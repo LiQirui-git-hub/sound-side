@@ -1,0 +1,804 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>声音从哪边来？</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      max-width: 900px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      line-height: 1.5;
+    }
+    button, select, input { font: inherit; }
+    button {
+      padding: .55rem .9rem;
+      margin: .2rem .3rem .2rem 0;
+      cursor: pointer;
+    }
+    button:disabled { cursor: not-allowed; opacity: .55; }
+    select { max-width: 100%; padding: .45rem; }
+    .row { margin: 1rem 0; }
+    .controls {
+      display: grid;
+      gap: .75rem;
+      padding: 1rem;
+      margin: 1rem 0;
+      border: 1px solid #ddd;
+      border-radius: .5rem;
+    }
+    .control-line {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: .5rem;
+    }
+    .control-line label { white-space: nowrap; }
+    meter { width: 100%; height: 2rem; }
+    #result {
+      font-size: 1.3rem;
+      font-weight: bold;
+      margin-top: 1rem;
+    }
+    .note { color: #555; }
+    pre {
+      color: #333;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      background: #f5f5f5;
+      padding: 1rem;
+      border-radius: .5rem;
+      max-height: 28rem;
+      overflow: auto;
+      font-size: .85rem;
+    }
+    details { margin-top: 1rem; }
+    summary { cursor: pointer; font-weight: 600; }
+    input[type="number"] { width: 6rem; }
+  </style>
+</head>
+<body>
+  <h1>左右声道检测 + 调试</h1>
+  <p>需要真正的双声道麦克风；普通单麦克风不能判断方向。</p>
+  <p class="note">
+    当前“可能偏左 / 可能偏右”只比较左右音量，不是严格声源定位。  
+    调试数据会显示每个声道、相关性、时间差、增益差、噪声等级和采样信息。
+  </p>
+
+  <button id="start" type="button">开始</button>
+  <button id="stop" type="button" disabled>停止</button>
+
+  <section class="controls" aria-label="麦克风和调试设置">
+    <div class="control-line">
+      <label for="micSelect">麦克风</label>
+      <select id="micSelect"><option value="">系统默认</option></select>
+      <button id="refreshMics" type="button">刷新设备</button>
+    </div>
+
+    <div class="control-line">
+      <label><input id="debugEnabled" type="checkbox" checked> 显示 / 更新调试信息</label>
+      <label><input id="swapChannels" type="checkbox"> 交换左右声道</label>
+      <label><input id="consoleLog" type="checkbox"> 定时输出到 console</label>
+    </div>
+
+    <div class="control-line">
+      <label for="maxLagMs">最大时间差搜索</label>
+      <input id="maxLagMs" type="number" min="0" max="20" step="0.1" value="1">
+      <span>ms</span>
+    </div>
+
+    <div class="control-line">
+      <button id="captureCsv" type="button">导出当前双声道采样 CSV</button>
+      <button id="downloadDiagnostic" type="button">导出完整诊断 JSON</button>
+      <button id="clearLog" type="button">清空事件日志</button>
+    </div>
+
+    <div class="control-line">
+      <span>校准采集：</span>
+      <button id="calSilence" type="button">静音</button>
+      <button id="calLeft" type="button">左边声音</button>
+      <button id="calCenter" type="button">中间声音</button>
+      <button id="calRight" type="button">右边声音</button>
+      <button id="clearCalibration" type="button">清空校准</button>
+    </div>
+    <p class="note">
+      建议校准：保持同一声音、同一音量、同一距离，先采集静音，再分别从左 / 中 / 右采集。  
+      每次采集约 1.2 秒：发声测试请在按下后持续发声，程序会取最强的一帧；静音测试会取最安静的一帧。  
+      校准快照会保存，但不会自动改判定算法。
+    </p>
+  </section>
+
+  <div class="row">
+    <div>左声道 <span id="leftValue">0</span></div>
+    <meter id="leftMeter" min="0" max="0.2" value="0"></meter>
+  </div>
+
+  <div class="row">
+    <div>右声道 <span id="rightValue">0</span></div>
+    <meter id="rightMeter" min="0" max="0.2" value="0"></meter>
+  </div>
+
+  <div id="result">未开始</div>
+
+  <details open>
+    <summary>运行信息 / 设备信息</summary>
+    <pre id="info"></pre>
+  </details>
+
+  <details open>
+    <summary>实时调试</summary>
+    <pre id="debugInfo">未开始</pre>
+  </details>
+
+  <details>
+    <summary>校准快照</summary>
+    <pre id="calibrationInfo">{}</pre>
+  </details>
+
+  <details>
+    <summary>事件日志</summary>
+    <pre id="eventLog"></pre>
+  </details>
+
+  <script>
+    const startBtn = document.querySelector('#start');
+    const stopBtn = document.querySelector('#stop');
+    const leftMeter = document.querySelector('#leftMeter');
+    const rightMeter = document.querySelector('#rightMeter');
+    const leftValue = document.querySelector('#leftValue');
+    const rightValue = document.querySelector('#rightValue');
+    const resultEl = document.querySelector('#result');
+    const infoEl = document.querySelector('#info');
+    const debugInfoEl = document.querySelector('#debugInfo');
+    const calibrationInfoEl = document.querySelector('#calibrationInfo');
+    const eventLogEl = document.querySelector('#eventLog');
+
+    const micSelect = document.querySelector('#micSelect');
+    const refreshMicsBtn = document.querySelector('#refreshMics');
+    const debugEnabled = document.querySelector('#debugEnabled');
+    const swapChannels = document.querySelector('#swapChannels');
+    const consoleLogEnabled = document.querySelector('#consoleLog');
+    const maxLagMsInput = document.querySelector('#maxLagMs');
+    const captureCsvBtn = document.querySelector('#captureCsv');
+    const downloadDiagnosticBtn = document.querySelector('#downloadDiagnostic');
+    const clearLogBtn = document.querySelector('#clearLog');
+
+    let stream = null;
+    let audioCtx = null;
+    let source = null;
+    let splitter = null;
+    let leftAnalyser = null;
+    let rightAnalyser = null;
+    let leftData = null;
+    let rightData = null;
+    let rafId = null;
+    let smoothLeft = 0;
+    let smoothRight = 0;
+    let currentMetrics = null;
+    let lastDebugRender = 0;
+    let lastConsoleLog = 0;
+    let eventLog = [];
+    let calibration = {};
+    let calibrationCaptureBusy = false;
+
+    function pretty(value) {
+      try { return JSON.stringify(value, null, 2); }
+      catch { return String(value); }
+    }
+
+    function safeCall(fn, fallback = null) {
+      try { return fn(); }
+      catch (err) { return fallback ?? { error: err?.message || String(err) }; }
+    }
+
+    function dbFS(x) {
+      return 20 * Math.log10(Math.max(Math.abs(x), 1e-12));
+    }
+
+    function dbRatio(a, b) {
+      return 20 * Math.log10(Math.max(Math.abs(a), 1e-12) / Math.max(Math.abs(b), 1e-12));
+    }
+
+    function clamp(value, min, max) {
+      return Math.min(max, Math.max(min, value));
+    }
+
+    function analyzeSamples(samples) {
+      let sum = 0;
+      let sumSq = 0;
+      let peak = 0;
+      let clippingSamples = 0;
+      let min = Infinity;
+      let max = -Infinity;
+
+      for (let i = 0; i < samples.length; i++) {
+        const x = samples[i];
+        sum += x;
+        sumSq += x * x;
+        const ax = Math.abs(x);
+        if (ax > peak) peak = ax;
+        if (ax >= 0.999) clippingSamples++;
+        if (x < min) min = x;
+        if (x > max) max = x;
+      }
+
+      const rms = Math.sqrt(sumSq / Math.max(samples.length, 1));
+      const dc = sum / Math.max(samples.length, 1);
+      const acRms = Math.sqrt(Math.max(0, sumSq / Math.max(samples.length, 1) - dc * dc));
+
+      return {
+        samples: samples.length,
+        rms,
+        acRms,
+        peak,
+        dBFS: dbFS(rms),
+        peakDBFS: dbFS(peak),
+        dc,
+        clippingSamples,
+        clippingRatio: clippingSamples / Math.max(samples.length, 1),
+        min: Number.isFinite(min) ? min : 0,
+        max: Number.isFinite(max) ? max : 0,
+        crestFactor: peak / Math.max(rms, 1e-12)
+      };
+    }
+
+    // shift > 0 表示 right 比 left 晚到 shift 个采样点：right[n + shift] 对齐 left[n]
+    function correlationAtShift(left, right, shift) {
+      const n = Math.min(left.length, right.length);
+      const start = shift > 0 ? 0 : -shift;
+      const end = shift > 0 ? n - shift : n;
+      let count = 0;
+      let sumA = 0;
+      let sumB = 0;
+      let sumAB = 0;
+      let sumA2 = 0;
+      let sumB2 = 0;
+
+      for (let i = start; i < end; i++) {
+        const a = left[i];
+        const b = right[i + shift];
+        count++;
+        sumA += a;
+        sumB += b;
+        sumAB += a * b;
+        sumA2 += a * a;
+        sumB2 += b * b;
+      }
+
+      if (count === 0) return 0;
+      const meanA = sumA / count;
+      const meanB = sumB / count;
+      const numerator = sumAB - count * meanA * meanB;
+      const denomA = sumA2 - count * meanA * meanA;
+      const denomB = sumB2 - count * meanB * meanB;
+      const denom = Math.sqrt(Math.max(0, denomA) * Math.max(0, denomB));
+      return denom > 1e-20 ? numerator / denom : 0;
+    }
+
+    function findBestShift(left, right, maxShift) {
+      maxShift = Math.max(0, Math.min(maxShift, left.length - 32, right.length - 32));
+      let bestShift = 0;
+      let bestCorrelation = -Infinity;
+      let minCorrelation = Infinity;
+      let maxCorrelation = -Infinity;
+      let bestAbsShift = 0;
+      let bestAbsCorrelation = -Infinity;
+
+      for (let shift = -maxShift; shift <= maxShift; shift++) {
+        const corr = correlationAtShift(left, right, shift);
+        if (corr > bestCorrelation) {
+          bestCorrelation = corr;
+          bestShift = shift;
+        }
+        if (corr < minCorrelation) minCorrelation = corr;
+        if (corr > maxCorrelation) maxCorrelation = corr;
+        if (Math.abs(corr) > bestAbsCorrelation) {
+          bestAbsCorrelation = Math.abs(corr);
+          bestAbsShift = shift;
+        }
+      }
+
+      const correlationAtZero = correlationAtShift(left, right, 0);
+      const sampleRate = audioCtx?.sampleRate || 48000;
+      return {
+        maxShiftSamples: maxShift,
+        correlationAtZero,
+        bestShiftSamples: bestShift,
+        bestShiftMs: bestShift / sampleRate * 1000,
+        rightDelaySamples: bestShift,
+        rightDelayMs: bestShift / sampleRate * 1000,
+        bestCorrelation: Number.isFinite(bestCorrelation) ? bestCorrelation : 0,
+        minCorrelation: Number.isFinite(minCorrelation) ? minCorrelation : 0,
+        maxCorrelation: Number.isFinite(maxCorrelation) ? maxCorrelation : 0,
+        bestAbsShiftSamples: bestAbsShift,
+        bestAbsShiftMs: bestAbsShift / sampleRate * 1000,
+        bestAbsCorrelation,
+        shiftConvention: 'shift > 0 means right channel arrives later than left; right[n + shift] aligns left[n]'
+      };
+    }
+
+    function inferSide(left, right, channelCount) {
+      if (typeof channelCount === 'number' && channelCount < 2) {
+        return '当前输入不是双声道，无法判断左右';
+      }
+
+      const total = left + right;
+      if (total < 0.005) return '没有明显声音';
+
+      const ratio = 1.25; // 一边比另一边强 25% 时，才判断“偏向某边”
+      if (left > right * ratio) return '左声道更强：可能偏左';
+      if (right > left * ratio) return '右声道更强：可能偏右';
+      return '左右接近：中间，或无法判断';
+    }
+
+    function logEvent(type, message, data = null) {
+      const entry = {
+        time: new Date().toISOString(),
+        type,
+        message,
+        data
+      };
+      eventLog.push(entry);
+      if (eventLog.length > 200) eventLog.shift();
+      renderEventLog();
+      console.log('[sound-side-debug]', entry);
+    }
+
+    function renderEventLog() {
+      eventLogEl.textContent = eventLog.map(e =>
+        `${e.time} [${e.type}] ${e.message}` +
+        (e.data ? `\n${pretty(e.data)}` : '')
+      ).join('\n\n');
+    }
+
+    function renderCalibration() {
+      calibrationInfoEl.textContent = pretty(calibration);
+    }
+
+    function applyRouting() {
+      if (!splitter || !leftAnalyser || !rightAnalyser) return;
+      const swapped = swapChannels.checked;
+      splitter.disconnect();
+      splitter.connect(leftAnalyser, swapped ? 1 : 0);
+      splitter.connect(rightAnalyser, swapped ? 0 : 1);
+      logEvent('routing', swapped ? '左右声道已交换' : '左右声道正常', { swapped });
+    }
+
+    async function refreshMics() {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+
+      const previous = micSelect.value;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices.filter(d => d.kind === 'audioinput');
+
+      micSelect.replaceChildren();
+      const defaultOption = document.createElement('option');
+      defaultOption.value = '';
+      defaultOption.textContent = '系统默认';
+      micSelect.appendChild(defaultOption);
+
+      mics.forEach((device, index) => {
+        const option = document.createElement('option');
+        option.value = device.deviceId;
+        option.textContent = device.label || `麦克风 ${index + 1}`;
+        micSelect.appendChild(option);
+      });
+
+      const values = Array.from(micSelect.options).map(o => o.value);
+      if (values.includes(previous)) micSelect.value = previous;
+    }
+
+    function getTrackInfo(track) {
+      if (!track) return null;
+      return {
+        kind: track.kind,
+        label: track.label,
+        readyState: track.readyState,
+        enabled: track.enabled,
+        muted: track.muted,
+        contentHint: track.contentHint,
+        settings: safeCall(() => track.getSettings?.() || {}, {}),
+        constraints: safeCall(() => track.getConstraints?.() || {}, {}),
+        capabilities: safeCall(() => track.getCapabilities?.() || {}, {})
+      };
+    }
+
+    function getAudioContextInfo() {
+      if (!audioCtx) return null;
+      return {
+        state: audioCtx.state,
+        sampleRate: audioCtx.sampleRate,
+        baseLatency: audioCtx.baseLatency,
+        outputLatency: audioCtx.outputLatency,
+        currentTime: audioCtx.currentTime,
+        renderQuantum: 128,
+        sourceChannelCount: source?.channelCount,
+        sourceChannelCountMode: source?.channelCountMode,
+        sourceChannelInterpretation: source?.channelInterpretation,
+        numberOfOutputs: source?.numberOfOutputs
+      };
+    }
+
+    function renderDeviceInfo(extra = {}) {
+      const track = stream?.getAudioTracks()[0];
+      infoEl.textContent = pretty({
+        浏览器报告通道数: track?.getSettings?.().channelCount ?? '未知',
+        设备: track?.label || '未知',
+        实际设置: track?.getSettings?.() || {},
+        track: getTrackInfo(track),
+        audioContext: getAudioContextInfo(),
+        requestedConstraints: stream?.getAudioTracks()[0]?.getConstraints?.() || {},
+        selectedDeviceId: micSelect.value || 'default',
+        ...extra
+      });
+    }
+
+    function tick() {
+      leftAnalyser.getFloatTimeDomainData(leftData);
+      rightAnalyser.getFloatTimeDomainData(rightData);
+
+      const leftStats = analyzeSamples(leftData);
+      const rightStats = analyzeSamples(rightData);
+      const rawLeft = leftStats.rms;
+      const rawRight = rightStats.rms;
+
+      // 简单平滑，减少跳动
+      smoothLeft = smoothLeft * 0.8 + rawLeft * 0.2;
+      smoothRight = smoothRight * 0.8 + rawRight * 0.2;
+
+      leftMeter.value = smoothLeft;
+      rightMeter.value = smoothRight;
+      leftValue.textContent = smoothLeft.toFixed(4);
+      rightValue.textContent = smoothRight.toFixed(4);
+
+      const track = stream?.getAudioTracks()[0];
+      const settings = track?.getSettings?.() || {};
+      const channelCount = settings.channelCount;
+      resultEl.textContent = inferSide(smoothLeft, smoothRight, channelCount);
+
+      const sampleRate = audioCtx.sampleRate || 48000;
+      const maxLagMs = clamp(Number(maxLagMsInput.value) || 0, 0, 20);
+      const maxShift = Math.floor(sampleRate * maxLagMs / 1000);
+      const pair = findBestShift(leftData, rightData, maxShift);
+      const calibrationSilence = calibration.silence || null;
+
+      currentMetrics = {
+        timestamp: new Date().toISOString(),
+        audioContext: getAudioContextInfo(),
+        trackSettings: settings,
+        fftSize: leftAnalyser.fftSize,
+        windowMs: leftData.length / sampleRate * 1000,
+        sampleRate,
+        maxLagMs,
+        rawLeft,
+        rawRight,
+        smoothLeft,
+        smoothRight,
+        totalSmoothed: smoothLeft + smoothRight,
+        silenceThreshold: 0.005,
+        triggered: smoothLeft + smoothRight >= 0.005,
+        left: leftStats,
+        right: rightStats,
+        pair,
+        balance: {
+          rmsRatioLeftOverRight: leftStats.rms / Math.max(rightStats.rms, 1e-12),
+          rmsRatioRightOverLeft: rightStats.rms / Math.max(leftStats.rms, 1e-12),
+          leftMinusRightDBFS: leftStats.dBFS - rightStats.dBFS,
+          leftMinusRightPeakDBFS: leftStats.peakDBFS - rightStats.peakDBFS,
+          snrLeftDB: calibrationSilence ? leftStats.dBFS - (calibrationSilence.left?.dBFS ?? -120) : null,
+          snrRightDB: calibrationSilence ? rightStats.dBFS - (calibrationSilence.right?.dBFS ?? -120) : null
+        },
+        calibrationLabels: Object.keys(calibration),
+        amplitudeSide: resultEl.textContent
+      };
+
+      const now = performance.now();
+      if (debugEnabled.checked && now - lastDebugRender > 100) {
+        debugInfoEl.textContent = pretty(currentMetrics);
+        lastDebugRender = now;
+      }
+      if (debugEnabled.checked && consoleLogEnabled.checked && now - lastConsoleLog > 500) {
+        console.log('[sound-side-live]', currentMetrics);
+        lastConsoleLog = now;
+      }
+
+      rafId = requestAnimationFrame(tick);
+    }
+
+    async function start() {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error('当前浏览器或页面环境不支持 navigator.mediaDevices.getUserMedia');
+        }
+
+        if (stream) await stop();
+
+        const selectedDeviceId = micSelect.value || undefined;
+        const requestedAudio = {
+          channelCount: { ideal: 2 },
+          echoCancellation: false,   // 尽量关闭处理，但浏览器不一定允许
+          noiseSuppression: false,   // 尽量关闭降噪，但浏览器不一定允许
+          autoGainControl: false,    // 尽量关闭自动增益，但浏览器不一定允许
+          voiceIsolation: false      // 尽量关闭语音隔离，但浏览器不一定允许
+        };
+        if (selectedDeviceId) requestedAudio.deviceId = { exact: selectedDeviceId };
+
+        const requestedConstraints = { video: false, audio: requestedAudio };
+        stream = await navigator.mediaDevices.getUserMedia(requestedConstraints);
+
+        const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextCtor) throw new Error('当前浏览器不支持 Web Audio API');
+
+        audioCtx = new AudioContextCtor();
+        await audioCtx.resume();
+
+        source = audioCtx.createMediaStreamSource(stream);
+        splitter = audioCtx.createChannelSplitter(2);
+
+        leftAnalyser = audioCtx.createAnalyser();
+        rightAnalyser = audioCtx.createAnalyser();
+        leftAnalyser.fftSize = 2048;
+        rightAnalyser.fftSize = 2048;
+        leftAnalyser.smoothingTimeConstant = 0;  // 只影响频谱，不影响时域读取
+        rightAnalyser.smoothingTimeConstant = 0;
+
+        leftData = new Float32Array(leftAnalyser.fftSize);
+        rightData = new Float32Array(rightAnalyser.fftSize);
+
+        source.connect(splitter);
+        applyRouting();
+
+        await refreshMics();
+        // refreshMics 可能清空选择；恢复用户选择
+        if (selectedDeviceId) {
+          const values = Array.from(micSelect.options).map(o => o.value);
+          if (values.includes(selectedDeviceId)) micSelect.value = selectedDeviceId;
+        }
+
+        renderDeviceInfo({ requestedConstraints });
+        logEvent('start', '麦克风已打开', {
+          requestedConstraints,
+          settings: stream.getAudioTracks()[0].getSettings?.(),
+          capabilities: safeCall(() => stream.getAudioTracks()[0].getCapabilities?.() || {}, {})
+        });
+
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        tick();
+      } catch (err) {
+        resultEl.textContent = '无法打开麦克风';
+        infoEl.textContent = `${err.name || 'Error'}: ${err.message || String(err)}`;
+        debugInfoEl.textContent = infoEl.textContent;
+        logEvent('error', '无法打开麦克风', { name: err.name, message: err.message });
+
+        // 打开失败时释放已经拿到的资源，并恢复按钮状态
+        if (stream) {
+          for (const track of stream.getTracks()) track.stop();
+          stream = null;
+        }
+        if (audioCtx) {
+          await audioCtx.close().catch(() => {});
+          audioCtx = null;
+        }
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+      }
+    }
+
+    async function stop() {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = null;
+
+      if (stream) {
+        for (const track of stream.getTracks()) track.stop();
+      }
+
+      if (audioCtx) {
+        await audioCtx.close().catch(() => {});
+      }
+
+      stream = null;
+      audioCtx = null;
+      source = null;
+      splitter = null;
+      leftAnalyser = null;
+      rightAnalyser = null;
+      leftData = null;
+      rightData = null;
+      currentMetrics = null;
+      smoothLeft = 0;
+      smoothRight = 0;
+
+      leftMeter.value = 0;
+      rightMeter.value = 0;
+      leftValue.textContent = '0';
+      rightValue.textContent = '0';
+
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      resultEl.textContent = '已停止';
+      logEvent('stop', '已停止');
+    }
+
+    function readSamplePairCsv() {
+      if (!leftAnalyser || !rightAnalyser || !audioCtx) return null;
+      const len = leftAnalyser.fftSize;
+      const left = new Float32Array(len);
+      const right = new Float32Array(len);
+      leftAnalyser.getFloatTimeDomainData(left);
+      rightAnalyser.getFloatTimeDomainData(right);
+      return { left, right, sampleRate: audioCtx.sampleRate };
+    }
+
+    function downloadText(filename, text, mime = 'text/plain;charset=utf-8') {
+      const blob = new Blob([text], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function timestampName() {
+      return new Date().toISOString().replace(/[:.]/g, '-');
+    }
+
+    function captureCsv() {
+      const data = readSamplePairCsv();
+      if (!data) {
+        logEvent('error', '还没有可导出的采样');
+        return;
+      }
+      const { left, right, sampleRate } = data;
+      const lines = ['time_s,left,right'];
+      for (let i = 0; i < left.length; i++) {
+        lines.push(`${(i / sampleRate).toFixed(9)},${left[i].toFixed(9)},${right[i].toFixed(9)}`);
+      }
+      const filename = `sound-side-samples-${timestampName()}.csv`;
+      downloadText(filename, lines.join('\n'), 'text/csv;charset=utf-8');
+      logEvent('export', '导出当前双声道采样 CSV', { filename, samples: left.length, sampleRate });
+    }
+
+    function getDiagnosticSnapshot() {
+      const track = stream?.getAudioTracks()[0] || null;
+      return {
+        createdAt: new Date().toISOString(),
+        userAgent: navigator.userAgent,
+        secureContext: window.isSecureContext,
+        location: window.location.href,
+        selectedDeviceId: micSelect.value || 'default',
+        selectedDeviceLabel: micSelect.selectedOptions[0]?.textContent || '',
+        requestedDebug: {
+          maxLagMs: Number(maxLagMsInput.value) || 0,
+          swappedChannels: swapChannels.checked,
+          debugEnabled: debugEnabled.checked
+        },
+        track: getTrackInfo(track),
+        audioContext: getAudioContextInfo(),
+        currentMetrics,
+        calibration,
+        eventLog
+      };
+    }
+
+    function downloadDiagnostic() {
+      const filename = `sound-side-diagnostic-${timestampName()}.json`;
+      downloadText(filename, pretty(getDiagnosticSnapshot()), 'application/json;charset=utf-8');
+      logEvent('export', '导出完整诊断 JSON', { filename });
+    }
+
+    function combinedRMS(metrics) {
+      const left = metrics?.left?.rms || 0;
+      const right = metrics?.right?.rms || 0;
+      return Math.hypot(left, right);
+    }
+
+    async function captureCalibration(label) {
+      if (calibrationCaptureBusy) {
+        logEvent('error', '上一次校准采集还没结束');
+        return;
+      }
+      if (!currentMetrics) {
+        logEvent('error', '还没有实时调试数据，请先开始');
+        return;
+      }
+
+      calibrationCaptureBusy = true;
+      const captureWindowMs = 1200;
+      const intervalMs = 50;
+      const frames = [];
+      const startedAt = performance.now();
+
+      try {
+        while (performance.now() - startedAt < captureWindowMs) {
+          if (currentMetrics) frames.push(currentMetrics);
+          await new Promise(resolve => setTimeout(resolve, intervalMs));
+        }
+
+        const fallback = currentMetrics;
+        if (frames.length === 0 && !fallback) {
+          logEvent('error', '校准采集失败：没有实时调试数据');
+          return;
+        }
+
+        const candidates = frames.length > 0 ? frames : [fallback];
+        const chooseMinimum = label === 'silence';
+        const selectedBy = chooseMinimum ? 'minCombinedRMS' : 'maxCombinedRMS';
+        const chosen = candidates.reduce((a, b) =>
+          chooseMinimum
+            ? (combinedRMS(b) < combinedRMS(a) ? b : a)
+            : (combinedRMS(b) > combinedRMS(a) ? b : a)
+        );
+
+        calibration[label] = {
+          ...chosen,
+          capturedAt: new Date().toISOString(),
+          calibrationCaptureWindowMs: captureWindowMs,
+          framesCaptured: candidates.length,
+          selectedBy
+        };
+        renderCalibration();
+        logEvent('calibration', `采集校准：${label}`, {
+          leftRMS: chosen.left?.rms,
+          rightRMS: chosen.right?.rms,
+          correlationAtZero: chosen.pair?.correlationAtZero,
+          bestShiftMs: chosen.pair?.bestShiftMs,
+          bestCorrelation: chosen.pair?.bestCorrelation,
+          framesCaptured: candidates.length,
+          selectedBy,
+          combinedRMS: combinedRMS(chosen)
+        });
+      } finally {
+        calibrationCaptureBusy = false;
+      }
+    }
+
+    function clearCalibration() {
+      calibration = {};
+      renderCalibration();
+      logEvent('calibration', '清空校准');
+    }
+
+    startBtn.addEventListener('click', start);
+    stopBtn.addEventListener('click', stop);
+    refreshMicsBtn.addEventListener('click', () => refreshMics().catch(err => logEvent('error', '刷新设备失败', err.message)));
+    swapChannels.addEventListener('change', () => {
+      if (splitter) {
+        // 重建连接时不调用 applyRouting，避免和现有连接冲突
+        splitter.disconnect();
+        splitter.connect(leftAnalyser, swapChannels.checked ? 1 : 0);
+        splitter.connect(rightAnalyser, swapChannels.checked ? 0 : 1);
+      }
+      logEvent('routing', swapChannels.checked ? '左右声道已交换' : '左右声道恢复正常', { swapped: swapChannels.checked });
+    });
+    captureCsvBtn.addEventListener('click', captureCsv);
+    downloadDiagnosticBtn.addEventListener('click', downloadDiagnostic);
+    clearLogBtn.addEventListener('click', () => { eventLog = []; renderEventLog(); });
+
+    document.querySelector('#calSilence').addEventListener('click', () => captureCalibration('silence'));
+    document.querySelector('#calLeft').addEventListener('click', () => captureCalibration('left'));
+    document.querySelector('#calCenter').addEventListener('click', () => captureCalibration('center'));
+    document.querySelector('#calRight').addEventListener('click', () => captureCalibration('right'));
+    document.querySelector('#clearCalibration').addEventListener('click', clearCalibration);
+
+    window.soundSideDebug = {
+      getSnapshot: () => currentMetrics,
+      getFullDiagnostic: getDiagnosticSnapshot,
+      getEvents: () => eventLog,
+      calibration: () => calibration,
+      captureCalibration,
+      captureCsv,
+      downloadDiagnostic
+    };
+
+    renderCalibration();
+    renderEventLog();
+    refreshMics().catch(() => {});
+  </script>
+</body>
+</html>
