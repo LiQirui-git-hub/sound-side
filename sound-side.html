@@ -119,6 +119,7 @@
     <div>右声道 <span id="rightValue">0</span></div>
     <meter id="rightMeter" min="0" max="0.2" value="0"></meter>
   </div>
+  <p class="note">每个声道独立读取时域采样并计算 RMS；不使用频率数据平均。</p>
 
   <div id="result">未开始</div>
 
@@ -193,14 +194,6 @@
       catch (err) { return fallback ?? { error: err?.message || String(err) }; }
     }
 
-    function dbFS(x) {
-      return 20 * Math.log10(Math.max(Math.abs(x), 1e-12));
-    }
-
-    function dbRatio(a, b) {
-      return 20 * Math.log10(Math.max(Math.abs(a), 1e-12) / Math.max(Math.abs(b), 1e-12));
-    }
-
     function clamp(value, min, max) {
       return Math.min(max, Math.max(min, value));
     }
@@ -233,8 +226,6 @@
         rms,
         acRms,
         peak,
-        dBFS: dbFS(rms),
-        peakDBFS: dbFS(peak),
         dc,
         clippingSamples,
         clippingRatio: clippingSamples / Math.max(samples.length, 1),
@@ -444,14 +435,14 @@
       const rawLeft = leftStats.rms;
       const rawRight = rightStats.rms;
 
-      // 简单平滑，减少跳动
+      // 方向判断使用平滑后的 RMS；每个声道的音量显示来自各自的时域 RMS
       smoothLeft = smoothLeft * 0.8 + rawLeft * 0.2;
       smoothRight = smoothRight * 0.8 + rawRight * 0.2;
 
-      leftMeter.value = smoothLeft;
-      rightMeter.value = smoothRight;
-      leftValue.textContent = smoothLeft.toFixed(4);
-      rightValue.textContent = smoothRight.toFixed(4);
+      leftMeter.value = clamp(leftStats.rms, 0, 0.2);
+      rightMeter.value = clamp(rightStats.rms, 0, 0.2);
+      leftValue.textContent = leftStats.rms.toFixed(4);
+      rightValue.textContent = rightStats.rms.toFixed(4);
 
       const track = stream?.getAudioTracks()[0];
       const settings = track?.getSettings?.() || {};
@@ -462,7 +453,6 @@
       const maxLagMs = clamp(Number(maxLagMsInput.value) || 0, 0, 20);
       const maxShift = Math.floor(sampleRate * maxLagMs / 1000);
       const pair = findBestShift(leftData, rightData, maxShift);
-      const calibrationSilence = calibration.silence || null;
 
       currentMetrics = {
         timestamp: new Date().toISOString(),
@@ -484,11 +474,7 @@
         pair,
         balance: {
           rmsRatioLeftOverRight: leftStats.rms / Math.max(rightStats.rms, 1e-12),
-          rmsRatioRightOverLeft: rightStats.rms / Math.max(leftStats.rms, 1e-12),
-          leftMinusRightDBFS: leftStats.dBFS - rightStats.dBFS,
-          leftMinusRightPeakDBFS: leftStats.peakDBFS - rightStats.peakDBFS,
-          snrLeftDB: calibrationSilence ? leftStats.dBFS - (calibrationSilence.left?.dBFS ?? -120) : null,
-          snrRightDB: calibrationSilence ? rightStats.dBFS - (calibrationSilence.right?.dBFS ?? -120) : null
+          rmsRatioRightOverLeft: rightStats.rms / Math.max(rightStats.rms, 1e-12)
         },
         calibrationLabels: Object.keys(calibration),
         amplitudeSide: resultEl.textContent
@@ -516,12 +502,15 @@
         if (stream) await stop();
 
         const selectedDeviceId = micSelect.value || undefined;
+        // 明确请求双声道，并关闭会改变音量测量结果的浏览器音频处理。
+        // 浏览器 / 驱动不一定支持；必须用 track.getSettings() 检查实际生效值。
         const requestedAudio = {
-          channelCount: { ideal: 2 },
-          echoCancellation: false,   // 尽量关闭处理，但浏览器不一定允许
-          noiseSuppression: false,   // 尽量关闭降噪，但浏览器不一定允许
-          autoGainControl: false,    // 尽量关闭自动增益，但浏览器不一定允许
-          voiceIsolation: false      // 尽量关闭语音隔离，但浏览器不一定允许
+          channelCount: { exact: 2 },  // 要求双声道
+          echoCancellation: false,      // 关闭回声消除
+          noiseSuppression: false,      // 关闭噪声抑制
+          autoGainControl: false,       // 关闭自动增益
+          voiceIsolation: false,        // 关闭语音隔离
+          suppressLocalAudioPlayback: false
         };
         if (selectedDeviceId) requestedAudio.deviceId = { exact: selectedDeviceId };
 
