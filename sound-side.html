@@ -81,6 +81,8 @@
       <label><input id="debugEnabled" type="checkbox" checked> 显示 / 更新调试信息</label>
       <label><input id="swapChannels" type="checkbox"> 交换左右声道</label>
       <label><input id="consoleLog" type="checkbox"> 定时输出到 console</label>
+      <label><input id="useGccPhatForResult" type="checkbox" checked> 用 GCC-PHAT TDOA 判定左右</label>
+      <label><input id="stabilityEnabled" type="checkbox" checked> 输出稳定（多帧投票 + 迟滞）</label>
     </div>
 
     <div class="control-line">
@@ -122,6 +124,7 @@
   <p class="note">每个声道独立读取时域采样并计算 RMS；不使用频率数据平均。</p>
 
   <div id="result">未开始</div>
+  <div id="tdoaResult" class="note">TDOA / GCC-PHAT：未开始</div>
 
   <details open>
     <summary>运行信息 / 设备信息</summary>
@@ -151,6 +154,7 @@
     const leftValue = document.querySelector('#leftValue');
     const rightValue = document.querySelector('#rightValue');
     const resultEl = document.querySelector('#result');
+    const tdoaResultEl = document.querySelector('#tdoaResult');
     const infoEl = document.querySelector('#info');
     const debugInfoEl = document.querySelector('#debugInfo');
     const calibrationInfoEl = document.querySelector('#calibrationInfo');
@@ -161,6 +165,8 @@
     const debugEnabled = document.querySelector('#debugEnabled');
     const swapChannels = document.querySelector('#swapChannels');
     const consoleLogEnabled = document.querySelector('#consoleLog');
+    const useGccPhatForResult = document.querySelector('#useGccPhatForResult');
+    const stabilityEnabled = document.querySelector('#stabilityEnabled');
     const maxLagMsInput = document.querySelector('#maxLagMs');
     const captureCsvBtn = document.querySelector('#captureCsv');
     const downloadDiagnosticBtn = document.querySelector('#downloadDiagnostic');
@@ -268,6 +274,163 @@
       return denom > 1e-20 ? numerator / denom : 0;
     }
 
+    // ---- TDOA / GCC-PHAT -------------------------------------------------
+    function fftRadix2(realInput, imagInput = null, inverse = false) {
+      const n = realInput.length;
+      if (n === 0 || (n & (n - 1)) !== 0) {
+        throw new Error('FFT length must be a non-zero power of two');
+      }
+
+      const re = Array.from(realInput, Number);
+      const im = imagInput ? Array.from(imagInput, Number) : new Array(n).fill(0);
+
+      // Bit-reversal permutation
+      let j = 0;
+      for (let i = 1; i < n; i++) {
+        let bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+          [re[i], re[j]] = [re[j], re[i]];
+          [im[i], im[j]] = [im[j], im[i]];
+        }
+      }
+
+      for (let len = 2; len <= n; len <<= 1) {
+        const angle = (inverse ? 2 : -2) * Math.PI / len;
+        const wLenRe = Math.cos(angle);
+        const wLenIm = Math.sin(angle);
+        const half = len >> 1;
+
+        for (let i = 0; i < n; i += len) {
+          let wRe = 1;
+          let wIm = 0;
+          for (let k = 0; k < half; k++) {
+            const evenRe = re[i + k];
+            const evenIm = im[i + k];
+            const oddRe = re[i + k + half];
+            const oddIm = im[i + k + half];
+
+            const vRe = oddRe * wRe - oddIm * wIm;
+            const vIm = oddRe * wIm + oddIm * wRe;
+
+            re[i + k] = evenRe + vRe;
+            im[i + k] = evenIm + vIm;
+            re[i + k + half] = evenRe - vRe;
+            im[i + k + half] = evenIm - vIm;
+
+            const nextWRe = wRe * wLenRe - wIm * wLenIm;
+            wIm = wRe * wLenIm + wIm * wLenRe;
+            wRe = nextWRe;
+          }
+        }
+      }
+
+      if (inverse) {
+        for (let i = 0; i < n; i++) {
+          re[i] /= n;
+          im[i] /= n;
+        }
+      }
+      return { re, im };
+    }
+
+    // GCC-PHAT：先做相位变换，再在互相关结果中寻找 TDOA 峰值。
+    // shift > 0 表示 right 比 left 晚到 shift 个采样点。
+    function findBestShiftGccPhat(leftInput, rightInput, maxShift) {
+      const n = Math.min(leftInput.length, rightInput.length);
+      if (n === 0 || (n & (n - 1)) !== 0) return null;
+
+      const shiftLimit = Math.max(0, Math.min(maxShift, n - 32));
+      const left = Array.from(leftInput.slice(0, n), Number);
+      const right = Array.from(rightInput.slice(0, n), Number);
+
+      const leftMean = left.reduce((sum, x) => sum + x, 0) / n;
+      const rightMean = right.reduce((sum, x) => sum + x, 0) / n;
+      for (let i = 0; i < n; i++) {
+        left[i] -= leftMean;
+        right[i] -= rightMean;
+      }
+
+      const X = fftRadix2(left);
+      const Y = fftRadix2(right);
+      const crossRe = new Array(n);
+      const crossIm = new Array(n);
+      const epsilon = 1e-12;
+
+      for (let k = 0; k < n; k++) {
+        // G[k] = conj(X[k]) * Y[k]
+        let re = X.re[k] * Y.re[k] + X.im[k] * Y.im[k];
+        let im = X.re[k] * Y.im[k] - X.im[k] * Y.re[k];
+
+        // PHAT: 只保留相位，去掉幅度加权
+        const magnitude = Math.hypot(re, im);
+        const scale = 1 / Math.max(magnitude, epsilon);
+        re *= scale;
+        im *= scale;
+        crossRe[k] = re;
+        crossIm[k] = im;
+      }
+
+      const correlation = fftRadix2(crossRe, crossIm, true).re;
+      const values = [];
+      for (let shift = -shiftLimit; shift <= shiftLimit; shift++) {
+        // G[k] = conj(X[k]) * Y[k] 的 IFFT 输出为 x[n] * y[n + shift]。
+        const index = shift < 0 ? n + shift : shift;
+        values.push({ shift, value: correlation[index] || 0 });
+      }
+
+      if (values.length === 0) return null;
+      const sorted = [...values].sort((a, b) => b.value - a.value);
+      const best = sorted[0];
+      let secondBestValue = -Infinity;
+      for (let i = 1; i < sorted.length; i++) {
+        if (Math.abs(sorted[i].shift - best.shift) > 1) {
+          secondBestValue = sorted[i].value;
+          break;
+        }
+      }
+      if (!Number.isFinite(secondBestValue)) secondBestValue = sorted[1]?.value ?? 0;
+
+      const sampleRate = audioCtx?.sampleRate || 48000;
+      const bestShiftSamples = best.shift;
+      const bestShiftMs = bestShiftSamples / sampleRate * 1000;
+      const bestValue = best.value;
+      return {
+        algorithm: 'GCC-PHAT',
+        fftSize: n,
+        maxShiftSamples: shiftLimit,
+        bestShiftSamples,
+        bestShiftMs,
+        rightDelaySamples: bestShiftSamples,
+        rightDelayMs: bestShiftMs,
+        bestValue,
+        secondBestValue,
+        peakToSecondRatio: secondBestValue > 1e-12
+          ? bestValue / Math.max(secondBestValue, 1e-12)
+          : null,
+        peakMargin: bestValue - secondBestValue,
+        correlationAtZeroRaw: correlationAtShift(leftInput, rightInput, 0),
+        correlationAtBestRaw: correlationAtShift(leftInput, rightInput, bestShiftSamples),
+        shiftConvention: 'shift > 0 means right channel arrives later than left; right[n + shift] aligns left[n]'
+      };
+    }
+
+    function inferSideFromGccPhat(gccPhat) {
+      if (!gccPhat) return 'TDOA / GCC-PHAT：无法计算';
+      const shift = gccPhat.bestShiftSamples || 0;
+      const rightDelayMs = gccPhat.bestShiftMs || 0;
+      const minShiftSamples = 1;
+
+      if (shift > minShiftSamples) {
+        return `TDOA / GCC-PHAT：可能偏左；right 比 left 晚到 ${rightDelayMs.toFixed(3)} ms`;
+      }
+      if (shift < -minShiftSamples) {
+        return `TDOA / GCC-PHAT：可能偏右；right 比 left 早到 ${Math.abs(rightDelayMs).toFixed(3)} ms`;
+      }
+      return 'TDOA / GCC-PHAT：中间、前后，或无法判断';
+    }
+
     function findBestShift(left, right, maxShift) {
       maxShift = Math.max(0, Math.min(maxShift, left.length - 32, right.length - 32));
       let bestShift = 0;
@@ -312,7 +475,7 @@
 
     function inferSide(left, right, channelCount) {
       if (typeof channelCount === 'number' && channelCount < 2) {
-        return '当前输入不是双声道，无法判断左右';
+        return '中间';
       }
 
       const total = left + right;
@@ -323,6 +486,83 @@
       if (right > left * ratio) return '右声道更强：可能偏右';
       return '左右接近：中间，或无法判断';
     }
+
+    function directionKindFromText(text) {
+      const value = String(text || '');
+      if (value.includes('可能偏左')) return 'left';
+      if (value.includes('可能偏右')) return 'right';
+      if (value.includes('没有明显声音')) return 'none';
+      if (value.includes('中间') || value.includes('左右接近') || value.includes('前后')) return 'center';
+      return 'unknown';
+    }
+
+    function formatDirection(kind, mode = 'amplitude') {
+      const prefix = mode === 'tdoa' ? 'TDOA / GCC-PHAT：' : '';
+      if (kind === 'left') return prefix + (mode === 'tdoa' ? '可能偏左' : '左声道更强：可能偏左');
+      if (kind === 'right') return prefix + (mode === 'tdoa' ? '可能偏右' : '右声道更强：可能偏右');
+      if (kind === 'none') return prefix + '没有明显声音';
+      if (kind === 'center') return prefix + (mode === 'tdoa' ? '中间、前后，或无法判断' : '左右接近：中间，或无法判断');
+      return prefix + (mode === 'tdoa' ? '中间、前后，或无法判断' : '左右接近：中间，或无法判断');
+    }
+
+    class DirectionStabilizer {
+      constructor(windowSize = 15, requiredVotes = 6, holdOnUnknown = true) {
+        this.windowSize = windowSize;
+        this.requiredVotes = requiredVotes;
+        this.holdOnUnknown = holdOnUnknown;
+        this.reset();
+      }
+
+      reset(current = 'unknown') {
+        this.history = [];
+        this.current = current;
+      }
+
+      push(rawKind, sound = true) {
+        if (!sound || rawKind === 'none') {
+          this.reset('none');
+          return this.current;
+        }
+
+        // holdOnUnknown：短暂失去判断时保留历史，不因为一帧噪声立即改判
+        if (rawKind === 'unknown' && this.holdOnUnknown) {
+          if (this.current === 'none') this.current = 'unknown';
+          return this.current;
+        }
+
+        this.history.push(rawKind);
+        while (this.history.length > this.windowSize) this.history.shift();
+
+        const kinds = ['left', 'right', 'center', 'unknown'];
+        const counts = Object.fromEntries(kinds.map(kind => [kind, 0]));
+        for (const kind of this.history) {
+          counts[kind] = (counts[kind] || 0) + 1;
+        }
+
+        const currentCount = counts[this.current] || 0;
+        let bestKind = this.current;
+        let bestCount = currentCount;
+        for (const kind of kinds) {
+          if (kind === this.current) continue;
+          if (counts[kind] > bestCount) {
+            bestKind = kind;
+            bestCount = counts[kind];
+          }
+        }
+
+        // 迟滞：新方向必须在滑动窗口中获得足够多帧支持，并且超过当前方向
+        if (bestKind !== this.current && bestCount >= this.requiredVotes && bestCount > currentCount) {
+          this.current = bestKind;
+        }
+        return this.current;
+      }
+
+      snapshot() {
+        return { history: [...this.history], current: this.current, windowSize: this.windowSize, requiredVotes: this.requiredVotes };
+      }
+    }
+
+    const resultStabilizer = new DirectionStabilizer(15, 6, true);
 
     function logEvent(type, message, data = null) {
       const entry = {
@@ -447,12 +687,40 @@
       const track = stream?.getAudioTracks()[0];
       const settings = track?.getSettings?.() || {};
       const channelCount = settings.channelCount;
-      resultEl.textContent = inferSide(smoothLeft, smoothRight, channelCount);
 
       const sampleRate = audioCtx.sampleRate || 48000;
       const maxLagMs = clamp(Number(maxLagMsInput.value) || 0, 0, 20);
       const maxShift = Math.floor(sampleRate * maxLagMs / 1000);
       const pair = findBestShift(leftData, rightData, maxShift);
+      pair.gccPhat = findBestShiftGccPhat(leftData, rightData, maxShift);
+
+      const amplitudeSide = inferSide(smoothLeft, smoothRight, channelCount);
+      let tdoaSide = inferSideFromGccPhat(pair.gccPhat);
+      if (typeof channelCount === 'number' && channelCount < 2) {
+        tdoaSide = 'TDOA / GCC-PHAT：中间';
+      } else if (smoothLeft + smoothRight < 0.005) {
+        tdoaSide = 'TDOA / GCC-PHAT：没有明显声音';
+      }
+      tdoaResultEl.textContent = tdoaSide;
+
+      const resultMode = useGccPhatForResult.checked ? 'tdoa' : 'amplitude';
+      const rawResultSide = resultMode === 'tdoa' ? tdoaSide : amplitudeSide;
+      const rawResultKind = directionKindFromText(rawResultSide);
+      const sound = smoothLeft + smoothRight >= 0.005;
+      const channelsReady = typeof channelCount !== 'number' || channelCount >= 2;
+
+      let stableResultKind = rawResultKind;
+      if (!channelsReady) {
+        resultStabilizer.reset('center');
+        stableResultKind = 'center';
+        resultEl.textContent = '中间';
+      } else if (stabilityEnabled.checked) {
+        stableResultKind = resultStabilizer.push(rawResultKind, sound);
+        resultEl.textContent = formatDirection(stableResultKind, resultMode);
+      } else {
+        resultStabilizer.reset();
+        resultEl.textContent = rawResultSide;
+      }
 
       currentMetrics = {
         timestamp: new Date().toISOString(),
@@ -477,7 +745,15 @@
           rmsRatioRightOverLeft: rightStats.rms / Math.max(rightStats.rms, 1e-12)
         },
         calibrationLabels: Object.keys(calibration),
-        amplitudeSide: resultEl.textContent
+        amplitudeSide,
+        tdoaSide,
+        rawResultSide,
+        rawResultKind,
+        stableResultKind,
+        stabilityEnabled: stabilityEnabled.checked,
+        stabilization: resultStabilizer.snapshot(),
+        resultSide: resultEl.textContent,
+        resultMode: resultMode === 'tdoa' ? 'GCC-PHAT TDOA' : 'amplitude RMS'
       };
 
       const now = performance.now();
@@ -500,12 +776,13 @@
         }
 
         if (stream) await stop();
+        resultStabilizer.reset();
 
         const selectedDeviceId = micSelect.value || undefined;
         // 明确请求双声道，并关闭会改变音量测量结果的浏览器音频处理。
         // 浏览器 / 驱动不一定支持；必须用 track.getSettings() 检查实际生效值。
         const requestedAudio = {
-          channelCount: { exact: 2 },  // 要求双声道
+          channelCount: { ideal: 2 },  // 优先请求双声道；单声道设备仍可打开，输出返回“中间”
           echoCancellation: false,      // 关闭回声消除
           noiseSuppression: false,      // 关闭噪声抑制
           autoGainControl: false,       // 关闭自动增益
@@ -558,6 +835,7 @@
         tick();
       } catch (err) {
         resultEl.textContent = '无法打开麦克风';
+        tdoaResultEl.textContent = 'TDOA / GCC-PHAT：无法打开麦克风';
         infoEl.textContent = `${err.name || 'Error'}: ${err.message || String(err)}`;
         debugInfoEl.textContent = infoEl.textContent;
         logEvent('error', '无法打开麦克风', { name: err.name, message: err.message });
@@ -599,6 +877,7 @@
       currentMetrics = null;
       smoothLeft = 0;
       smoothRight = 0;
+      resultStabilizer.reset();
 
       leftMeter.value = 0;
       rightMeter.value = 0;
@@ -608,6 +887,7 @@
       startBtn.disabled = false;
       stopBtn.disabled = true;
       resultEl.textContent = '已停止';
+      tdoaResultEl.textContent = 'TDOA / GCC-PHAT：已停止';
       logEvent('stop', '已停止');
     }
 
@@ -756,7 +1036,10 @@
     startBtn.addEventListener('click', start);
     stopBtn.addEventListener('click', stop);
     refreshMicsBtn.addEventListener('click', () => refreshMics().catch(err => logEvent('error', '刷新设备失败', err.message)));
+    useGccPhatForResult.addEventListener('change', () => resultStabilizer.reset());
+    stabilityEnabled.addEventListener('change', () => resultStabilizer.reset());
     swapChannels.addEventListener('change', () => {
+      resultStabilizer.reset();
       if (splitter) {
         // 重建连接时不调用 applyRouting，避免和现有连接冲突
         splitter.disconnect();
